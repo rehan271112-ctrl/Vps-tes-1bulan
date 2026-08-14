@@ -1,0 +1,206 @@
+name: Hanz-Aerohost - Auto Restart
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Durasi total (jam, maks 720 = 30 hari)'
+        required: true
+        default: '24'
+        type: choice
+        options: ['1', '6', '12', '24', '48', '72', '168', '336', '720']
+      password:
+        description: 'Password SSH root (kosongkan = auto-generate)'
+        required: false
+        type: string
+
+  schedule:
+    - cron: '*/30 * * * *'
+
+jobs:
+  ssh-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 43200
+    continue-on-error: false
+
+    steps:
+      - name: Restore State from Artifact
+        id: restore
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ssh-state
+          path: /tmp/
+
+      - name: Check Duration
+        id: check
+        run: |
+          TOTAL_HOURS=${{ github.event.inputs.duration || '24' }}
+          STATE_FILE="/tmp/ssh_state"
+          TUNNEL_FILE="/tmp/tunnel_host"
+          PASS_FILE="/tmp/root_pass"
+          
+          # === Jika state ada, baca ===
+          if [ -f "$STATE_FILE" ]; then
+            REMAINING=$(cat "$STATE_FILE")
+            TUNNEL_HOST=$(cat "$TUNNEL_FILE" 2>/dev/null || echo "")
+            ROOT_PASS=$(cat "$PASS_FILE" 2>/dev/null || echo "")
+            echo "📂 State ditemukan, sisa: ${REMAINING} jam"
+          else
+            # === State tidak ada → Generate baru ===
+            REMAINING=$TOTAL_HOURS
+            echo "$REMAINING" > "$STATE_FILE"
+            
+            # Generate password
+            if [ -n "${{ github.event.inputs.password }}" ]; then
+              ROOT_PASS="${{ github.event.inputs.password }}"
+            else
+              ROOT_PASS=$(openssl rand -base64 16 | tr -dc 'A-Za-z0-9' | head -c 16)
+            fi
+            echo "$ROOT_PASS" > "$PASS_FILE"
+            
+            # Setup SSH + Hostname
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq openssh-server curl
+            curl -sL "https://github.com/cloudflare/cloudflared/releases/download/2024.12.2/cloudflared-linux-amd64" \
+              -o /tmp/cloudflared && chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+            
+            # 🔥 SET HOSTNAME
+            sudo hostnamectl set-hostname Hanz-Aerohost
+            sudo sed -i "s/127.0.1.1.*/127.0.1.1 Hanz-Aerohost/" /etc/hosts
+            
+            echo "root:${ROOT_PASS}" | sudo chpasswd
+            sudo sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+            sudo sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+            sudo sed -i 's/UsePAM yes/UsePAM no/' /etc/ssh/sshd_config
+            sudo mkdir -p /run/sshd
+            sudo ssh-keygen -A
+            sudo /usr/sbin/sshd
+            
+            # Start Cloudflare Tunnel
+            cloudflared tunnel --url tcp://localhost:22 > /tmp/cf.log 2>&1 &
+            TUNNEL_HOST=""
+            for i in $(seq 1 30); do
+              TUNNEL_HOST=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+              [ -n "$TUNNEL_HOST" ] && break
+              sleep 2
+            done
+            echo "$TUNNEL_HOST" > "$TUNNEL_FILE"
+            
+            echo "🆕 State baru dibuat, durasi: ${REMAINING} jam"
+          fi
+          
+          # === Kalau sisa <= 0, matikan ===
+          if [ "$REMAINING" -le 0 ]; then
+            echo "⏰ Waktu habis! Hapus state & matikan."
+            rm -f "$STATE_FILE" "$TUNNEL_FILE" "$PASS_FILE"
+            echo "timeout=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          echo "remaining=${REMAINING}" >> $GITHUB_OUTPUT
+          echo "timeout=false" >> $GITHUB_OUTPUT
+          echo "tunnel_host=${TUNNEL_HOST}" >> $GITHUB_OUTPUT
+          echo "root_pass=${ROOT_PASS}" >> $GITHUB_OUTPUT
+
+      - name: Show SSH Access Info
+        if: steps.check.outputs.timeout == 'false'
+        env:
+          REMAINING: ${{ steps.check.outputs.remaining }}
+          TUNNEL_HOST: ${{ steps.check.outputs.tunnel_host }}
+          ROOT_PASS: ${{ steps.check.outputs.root_pass }}
+        run: |
+          # Ambil IP publik
+          IP=$(curl -s ifconfig.me)
+          
+          cat >> $GITHUB_STEP_SUMMARY << EOF
+          ## 🚀 VPS Hanz-Aerohost - Status
+
+          | Field | Value |
+          |-------|-------|
+          | **Hostname** | \`Hanz-Aerohost\` |
+          | **IP Publik** | \`$IP\` |
+          | **Username** | \`root\` |
+          | **Password** | \`${ROOT_PASS}\` |
+          | **Tunnel Host** | \`${TUNNEL_HOST}\` |
+          | **Port** | \`443\` |
+          | **Sisa Durasi** | ${REMAINING} jam |
+
+          ### ✅ Cara SSH
+          \`\`\`bash
+          ssh -o ProxyCommand="cloudflared access tcp --hostname ${TUNNEL_HOST}" root@${TUNNEL_HOST}
+          \`\`\`
+
+          ### 📊 Status VPS
+          \`\`\`
+          Hostname    : Hanz-Aerohost
+          IP Publik   : $IP
+          Tunnel Host : ${TUNNEL_HOST}
+          SSH User    : root
+          SSH Pass    : ${ROOT_PASS}
+          Durasi      : ${REMAINING} jam
+          \`\`\`
+          EOF
+
+          echo "╔══════════════════════════════════════════════════════════╗"
+          echo "║              🚀 Hanz-Aerohost VPS                      ║"
+          echo "╠══════════════════════════════════════════════════════════╣"
+          printf "║ Hostname     : %-40s║\n" "Hanz-Aerohost"
+          printf "║ IP Publik    : %-40s║\n" "$IP"
+          printf "║ Tunnel Host  : %-40s║\n" "${TUNNEL_HOST}"
+          printf "║ Password     : %-40s║\n" "${ROOT_PASS}"
+          printf "║ Sisa Durasi  : %-40s║\n" "${REMAINING} jam"
+          echo "╠══════════════════════════════════════════════════════════╣"
+          echo "║ ✅ SSH: ssh -o ProxyCommand=\"cloudflared access tcp    ║"
+          echo "║        --hostname ${TUNNEL_HOST}\" root@${TUNNEL_HOST} ║"
+          echo "╚══════════════════════════════════════════════════════════╝"
+
+      - name: Keep Alive & Update State
+        if: steps.check.outputs.timeout == 'false'
+        env:
+          REMAINING: ${{ steps.check.outputs.remaining }}
+        run: |
+          STATE_FILE="/tmp/ssh_state"
+          SLEEP_HOURS=1
+          
+          while [ $(cat "$STATE_FILE") -gt 0 ]; do
+            CURRENT=$(cat "$STATE_FILE")
+            NEW=$((CURRENT - SLEEP_HOURS))
+            
+            if [ "$NEW" -lt 0 ]; then
+              NEW=0
+            fi
+            
+            echo "$NEW" > "$STATE_FILE"
+            echo "⏱️ Sisa waktu: ${NEW} jam"
+            
+            if [ "$NEW" -eq 0 ]; then
+              echo "⏰ Waktu habis!"
+              rm -f "$STATE_FILE" /tmp/tunnel_host /tmp/root_pass
+              break
+            fi
+            
+            sleep 3600
+          done
+
+      - name: Save State to Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-state
+          path: |
+            /tmp/ssh_state
+            /tmp/tunnel_host
+            /tmp/root_pass
+          retention-days: 30
+
+      - name: Auto Restart on Failure
+        if: failure() && github.event_name == 'workflow_dispatch'
+        run: |
+          echo "🔄 Workflow mati! Restart otomatis dalam 5 detik..."
+          sleep 5
+          curl -X POST \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            https://api.github.com/repos/${{ github.repository }}/actions/workflows/${{ github.workflow }}/dispatches \
+            -d '{"ref":"main","inputs":{"duration":"${{ github.event.inputs.duration }}","password":"${{ github.event.inputs.password }}"}}'
